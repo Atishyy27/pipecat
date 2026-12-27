@@ -1,0 +1,106 @@
+name: check
+on:
+  push:
+    branches: ['ci/stt-late-stop-run']
+concurrency: { group: pipecat-pr, cancel-in-progress: true }
+# bash with pipefail, so a failure in front of `| tail` still fails the step
+defaults: { run: { shell: bash } }
+env:
+  BASE: ccdddae140611a0bb135fb59d2f7c2227102141e
+  # the extras of their own tests.yaml
+  EXTRAS: >-
+    --extra aic --extra anthropic --extra aws --extra aws-nova-sonic --extra azure --extra cli --extra cloudflare
+    --extra daily --extra deepgram --extra google --extra langchain --extra livekit --extra mcp --extra moq
+    --extra openai --extra pgmq --extra piper --extra redis --extra resampy --extra rime --extra runner
+    --extra sagemaker --extra sarvam --extra sip --extra soxr --extra speechmatics --extra tracing --extra typesafe
+    --extra webrtc --extra websocket
+jobs:
+  before-after:
+    name: ${{ matrix.fix.name }}, new tests, old then new
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        fix:
+          - { name: stt, sha: 260c4c82de7c304895fe885a66c4fb75ec588900, new: tests/test_stt_span_start.py }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: Atishyy27/pipecat, ref: '${{ matrix.fix.sha }}', fetch-depth: 2 }
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12 && uv sync -q --group dev $EXTRAS
+      - name: old must fail, new must pass
+        run: |
+          git fetch -q --depth 1 https://github.com/Atishyy27/pipecat.git "$BASE"
+          echo "DIFF against old head: $(git diff --stat FETCH_HEAD HEAD | tail -1) | $(git diff --name-only FETCH_HEAD HEAD | tr '\n' ' ')"
+          git checkout -q FETCH_HEAD -- src
+          before=0; uv run pytest -n 0 -v --tb=short ${{ matrix.fix.new }} > /tmp/main.log 2>&1 || before=$?
+          echo "RESULT old exit=$before | $(tail -1 /tmp/main.log)"
+          grep -E "^(FAILED|PASSED|E   )|^tests.*(PASSED|FAILED)" /tmp/main.log | head -24 || true
+          git checkout -q HEAD -- src
+          after=0; uv run pytest -n 0 -v --tb=short ${{ matrix.fix.new }} > /tmp/fix.log 2>&1 || after=$?
+          echo "RESULT fix exit=$after | $(tail -1 /tmp/fix.log)"
+          test $before -ne 0 && test $after -eq 0
+  format:
+    name: ${{ matrix.fix.name }}, every step of their format.yaml, and the build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        fix:
+          - { name: stt, sha: 260c4c82de7c304895fe885a66c4fb75ec588900, new: tests/test_stt_span_start.py }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: Atishyy27/pipecat, ref: '${{ matrix.fix.sha }}' }
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12 && uv sync -q --group dev --all-extras --no-extra gstreamer --no-extra local
+      - name: ruff format
+        run: uv run ruff format --diff
+      - name: ruff check
+        if: always()
+        run: uv run ruff check
+      - name: ruff text encoding
+        if: always()
+        run: uv run ruff check --preview --select PLW1514 src/pipecat
+      - name: pyright
+        if: always()
+        run: uv run pyright 2>&1 | tail -15
+      - name: CLI registry drift
+        if: always()
+        run: |
+          uv run scripts/cli/update_registry.py 2>&1 | tail -5
+          git diff --exit-code src/pipecat/cli/registry/_imports.py src/pipecat/cli/registry/_configs.py
+      - name: CLI service coverage
+        if: always()
+        run: uv run scripts/cli/check_service_coverage.py 2>&1 | tail -5
+      - name: changelog fragment names
+        if: always()
+        run: uv run python scripts/check-changelog-fragments.py
+      - name: tests use the public API
+        if: always()
+        run: uv run python scripts/check-test-private-access.py
+      - name: build
+        if: always()
+        run: uv build 2>&1 | tail -3
+  tests:
+    name: ${{ matrix.fix.name }}, their test job, part ${{ matrix.part }} of 8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        fix:
+          - { name: stt, sha: 260c4c82de7c304895fe885a66c4fb75ec588900, new: tests/test_stt_span_start.py }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: Atishyy27/pipecat, ref: '${{ matrix.fix.sha }}' }
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12 && uv sync -q --group dev $EXTRAS
+      - name: tests
+        run: |
+          git ls-files tests | grep -E '(^|/)(test_[^/]*|[^/]*_test)\.py$' > /tmp/all
+          awk -v p=${{ matrix.part }} 'NR % 8 == p % 8' /tmp/all > /tmp/part
+          echo "part ${{ matrix.part }}: $(wc -l < /tmp/part) of $(wc -l < /tmp/all) test files"
+          uv run pytest -n 4 -q $(cat /tmp/part) 2>&1 | tail -12
